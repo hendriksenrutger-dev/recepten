@@ -77,6 +77,11 @@ html,body{height:100%;background:var(--cr);color:var(--tx);font-family:'DM Sans'
 .lh{display:flex;justify-content:space-between;align-items:center;padding:.6rem 1rem .3rem;flex-shrink:0}
 .lt{font-family:'Playfair Display',serif;font-size:.95rem;color:var(--tx)}.lc{font-size:.78rem;color:var(--tl)}
 .rl{flex:1;overflow-y:auto;padding:.5rem .75rem 5rem;display:flex;flex-direction:column;gap:.5rem}
+.vk-kop{font-size:.72rem;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--or);padding:.15rem .25rem .1rem}
+.rc.vk{border-color:var(--or);background:rgba(232,100,42,.05)}
+.vk-weg{background:none;border:none;color:var(--tl);font-size:1.1rem;line-height:1;padding:.4rem;cursor:pointer;border-radius:8px}
+.vk-knop{display:inline-flex;align-items:center;gap:.35rem;background:none;border:1px solid var(--br);border-radius:999px;padding:.3rem .85rem;font-size:.8rem;font-weight:600;color:var(--tl);cursor:pointer;margin:.1rem 0 .6rem}
+.vk-knop.aan{background:var(--or);border-color:var(--or);color:#fff}
 .rc{background:var(--wh);border:1px solid var(--br);border-radius:var(--ra);cursor:pointer;display:flex;align-items:center;gap:.75rem;padding:.65rem .85rem;transition:transform .2s,border-color .2s;animation:fu .3s ease both}
 .rc:hover{border-color:var(--bm);transform:translateX(3px)}
 @keyframes fu{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
@@ -796,7 +801,57 @@ function normalizeRecipe(r) {
   return r;
 }
 
+// -- VANDAAG KOKEN (vastgezette recepten, op al je apparaten) --------
+// Staat in boodschappen_instellingen onder 'cucina_vandaag': [{ id, tot }] met tot = tijdstip (ms) waarop het vanzelf verdwijnt.
+var VANDAAG_KEY = 'cucina_vandaag';
+var VANDAAG_DAGEN = 3;                 // een speld verdwijnt na drie dagen als je hem niet eerder weghaalt
+var vandaag = [];
+function vandaagGeldig(l) {
+  var nu = Date.now();
+  return (Array.isArray(l) ? l : []).filter(function(v){ return v && v.id != null && v.tot > nu; });
+}
+try { vandaag = vandaagGeldig(JSON.parse(localStorage.getItem(VANDAAG_KEY) || '[]')); } catch(e) { vandaag = []; }
+function vandaagStaat(id) { return vandaag.some(function(v){ return String(v.id) === String(id); }); }
+function vandaagHaal() {
+  return sbf('/rest/v1/boodschappen_instellingen?sleutel=eq.' + VANDAAG_KEY + '&select=waarde').then(function(rijen) {
+    var l = []; try { l = JSON.parse(rijen && rijen[0] ? rijen[0].waarde || '[]' : '[]'); } catch(e) {}
+    return vandaagGeldig(l);
+  });
+}
+function vandaagBewaar(l) {
+  vandaag = l;
+  try { localStorage.setItem(VANDAAG_KEY, JSON.stringify(l)); } catch(e) {}
+  return sbf('/rest/v1/boodschappen_instellingen?on_conflict=sleutel', { method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal',
+    body: JSON.stringify({ sleutel: VANDAAG_KEY, waarde: JSON.stringify(l) }) });
+}
+function vandaagLaad() {
+  return vandaagHaal().then(function(l) {
+    vandaag = l; try { localStorage.setItem(VANDAAG_KEY, JSON.stringify(l)); } catch(e) {}
+    renderList(); vandaagKnop();
+  }).catch(function(){});
+}
+// Aan- of uitzetten: eerst de nieuwste stand ophalen, zodat een ander apparaat niet wordt overschreven
+function vandaagWissel(id) {
+  var aan = !vandaagStaat(id);
+  var klaar = function(l) {
+    l = l.filter(function(v){ return String(v.id) !== String(id); });
+    if (aan) l.unshift({ id: id, tot: Date.now() + VANDAAG_DAGEN * 864e5 });
+    vandaag = l; renderList(); vandaagKnop();
+    return vandaagBewaar(l).then(function(){ toast(aan ? 'Vastgezet bij Vandaag koken' : 'Niet meer vastgezet'); })
+      .catch(function(){ toast('Opslaan mislukt, probeer het nog eens', 'err'); });
+  };
+  return vandaagHaal().then(klaar, function(){ return klaar(vandaag.slice()); });
+}
+function vandaagKnop() {
+  var b = document.getElementById('vk-knop'); if (!b || curId == null) return;
+  var aan = vandaagStaat(curId);
+  b.className = 'vk-knop' + (aan ? ' aan' : '');
+  b.innerHTML = '&#128204; ' + (aan ? 'Vastgezet voor vandaag' : 'Vandaag koken');
+  b.setAttribute('aria-pressed', aan ? 'true' : 'false');
+}
+
 function loadRecipes() {
+  vandaagLaad();
   sbf('/rest/v1/recipes?order=created_at.desc').then(function(d) {
     recipes = (d || []).map(normalizeRecipe);
     setDbStatus(true);
@@ -984,7 +1039,17 @@ function renderList() {
     return;
   }
   var sorted = filtered.slice().sort(function(a,b){ return a.name.localeCompare(b.name,'nl'); });
-  list.innerHTML = sorted.map(function(r, i) {
+  var vastHtml = '';
+  if (!skSelectMode && filter === 'alle' && !q) {
+    var vast = vandaagGeldig(vandaag).map(function(v){ return recipes.find(function(x){ return String(x.id) === String(v.id); }); }).filter(Boolean);
+    if (vast.length) vastHtml = '<div class="vk-kop">&#128204; Vandaag koken</div>' + vast.map(function(r) {
+      var em = esc(r.emoji) || CE[r.category] || '&#127860;';
+      return '<div class="rc vk"><span class="re" onclick="showDetail(\'' + r.id + '\')">' + em + '</span>' +
+        '<div class="ri" onclick="showDetail(\'' + r.id + '\')"><div class="rn">' + esc(r.name) + '</div><div class="rm">' + (r.category || 'overig') + (r.time ? ' - ' + r.time + ' min' : '') + '</div></div>' +
+        '<button class="vk-weg" onclick="vandaagWissel(\'' + r.id + '\')" aria-label="Niet meer vastzetten">&#10005;</button></div>';
+    }).join('');
+  }
+  list.innerHTML = vastHtml + sorted.map(function(r, i) {
     if (!r.name) return '';
     var em = esc(r.emoji) || CE[r.category] || '&#127860;';
     var meta = (r.category || 'overig') + (r.time ? ' - ' + r.time + ' min' : '');
@@ -1039,10 +1104,12 @@ function renderDetail(r) {
         '<button onclick="triggerPhotoUpload(\'' + r.id + '\')" style="background:none;border:1px dashed var(--br);border-radius:8px;padding:.28rem .8rem;font-size:.75rem;color:var(--tl);cursor:pointer">&#128247; Foto toevoegen</button>' +
       '</div>';
 
+  setTimeout(vandaagKnop, 0);
   document.getElementById('dbody').innerHTML =
     photoBlock +
     '<div class="dtg" id="dtg-' + r.id + '"><span class="tag" style="cursor:pointer" onclick="window._editCatId=\'' + r.id + '\';editCategory()" title="Categorie wijzigen">' + esc(r.category||'overig') + ' &#9998;</span>' + (r.difficulty ? '<span class="tag" style="background:rgba(232,100,42,.1);color:var(--or)">' + esc(r.difficulty) + '</span>' : '') + '</div>' +
     '<div class="dtw"><h2 class="dti" id="dtitl">' + esc(r.name) + '</h2><button class="el" onclick="editTitle(\'' + r.id + '\')">bewerken</button></div>' +
+    '<button class="vk-knop" id="vk-knop" onclick="vandaagWissel(\'' + r.id + '\')"></button>' +
     '<div class="dst">' +
       (r.time ? '<div class="ds"><div class="dsl">Tijd</div><div class="dsv">' + esc(r.time) + ' min</div></div>' : '<div class="ds"><div class="dsl">Tijd</div><div class="dsv">--</div></div>') +
       '<div class="ds"><div class="dsl">Personen</div><div class="dsv">' + esc(r.servings||4) + '</div></div>' +
